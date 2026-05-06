@@ -42,6 +42,34 @@ struct Project: Codable, Identifiable, Hashable {
     /// Persisted "user wants this running" intent. Set true when user clicks Start, cleared
     /// only when user explicitly Stops. Used to auto-resume running servers on next launch.
     var shouldBeRunning: Bool = false
+    /// A second freeform shell command (e.g. tests, watcher, lint, db). Persisted per project.
+    /// Run via its own ProcessRunner with its own log buffer; independent of the main launch.
+    var customCommand: String = ""
+}
+
+// MARK: - Virtual devices (iOS Simulator / Android emulator)
+
+enum DeviceKind: String, Codable, Hashable {
+    case ios = "iOS"
+    case android = "Android"
+}
+
+enum DeviceState: String, Codable, Hashable {
+    case booted        // running
+    case shutdown      // stopped
+    case unknown
+}
+
+struct VirtualDevice: Identifiable, Hashable {
+    /// iOS = UDID; Android = AVD name.
+    let id: String
+    let kind: DeviceKind
+    let name: String
+    /// "iOS 17.0" / "Android API 34" / etc.
+    let runtime: String
+    var state: DeviceState
+    /// adb serial for a running Android emulator (e.g. "emulator-5554"). nil otherwise.
+    var androidSerial: String?
 }
 
 struct ListeningPort: Identifiable, Hashable {

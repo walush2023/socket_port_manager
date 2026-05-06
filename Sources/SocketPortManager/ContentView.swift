@@ -8,6 +8,7 @@ struct ContentView: View {
     enum Tab: String, CaseIterable, Identifiable {
         case projects = "Projects"
         case allPorts = "All Listening Ports"
+        case devices = "Devices"
         var id: String { rawValue }
     }
 
@@ -24,6 +25,7 @@ struct ContentView: View {
             switch tab {
             case .projects: ProjectsPane()
             case .allPorts: AllPortsPane()
+            case .devices:  DevicesPane()
             }
         }
         // The MenuBarExtra `.window` style mounts/unmounts ContentView when the popover is
@@ -47,15 +49,29 @@ struct ProjectsPane: View {
                     }
                 }
                 Divider()
-                HStack {
-                    Button { addProject() } label: { Image(systemName: "plus") }
+                HStack(spacing: 4) {
+                    // Both buttons share an identical fixed frame so + and - render the same size,
+                    // independent of disabled state or symbol intrinsic width.
+                    Button { addProject() } label: {
+                        Image(systemName: "plus")
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+
                     Button {
                         if let id = model.selectedProjectID,
                            let p = model.projects.first(where: { $0.id == id }) {
                             model.removeProject(p)
                         }
-                    } label: { Image(systemName: "minus") }
+                    } label: {
+                        Image(systemName: "minus")
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
                     .disabled(model.selectedProjectID == nil)
+
                     Spacer()
                 }
                 .padding(6)
@@ -88,7 +104,10 @@ struct ProjectsPane: View {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.prompt = "Add"
-        panel.level = .modalPanel
+        // Menu-bar popovers float at .popUpMenu level, which is *above* .modalPanel — so
+        // .modalPanel would render the open panel underneath the app. Use .screenSaver
+        // (the highest standard window level) so the file browser draws on top of everything.
+        panel.level = .screenSaver
         // Center on the screen that has the cursor; otherwise it anchors weirdly under the
         // menu-bar popover on multi-display setups.
         if let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) })
@@ -199,26 +218,12 @@ struct ProjectDetail: View {
                 .background(RoundedRectangle(cornerRadius: 6).fill(.quaternary))
             }
 
-            // Log
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 1) {
-                        ForEach(Array(runner.logLines.enumerated()), id: \.offset) { idx, line in
-                            Text(line)
-                                .font(.system(size: 11, design: .monospaced))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .id(idx)
-                        }
-                    }
-                    .padding(6)
-                }
-                .background(RoundedRectangle(cornerRadius: 6).fill(.black.opacity(0.85)))
-                .foregroundStyle(.green)
-                .onChange(of: runner.logLines.count) { _, n in
-                    proxy.scrollTo(n - 1, anchor: .bottom)
-                }
-            }
-            .frame(minHeight: 160)
+            // Main launch log
+            LogView(runner: runner, tint: .green)
+                .frame(minHeight: 120)
+
+            // Custom command (independent runner & log)
+            CustomCommandSection(project: project)
         }
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -449,6 +454,181 @@ struct AllPortsPane: View {
             $0.command.lowercased().contains(q) ||
             String($0.pid).contains(q) ||
             $0.address.lowercased().contains(q)
+        }
+    }
+}
+
+// MARK: - Reusable log view
+
+struct LogView: View {
+    @ObservedObject var runner: ProcessRunner
+    let tint: Color
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    ForEach(Array(runner.logLines.enumerated()), id: \.offset) { idx, line in
+                        Text(line)
+                            .font(.system(size: 11, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .id(idx)
+                    }
+                }
+                .padding(6)
+            }
+            .background(RoundedRectangle(cornerRadius: 6).fill(.black.opacity(0.85)))
+            .foregroundStyle(tint)
+            .onChange(of: runner.logLines.count) { _, n in
+                proxy.scrollTo(n - 1, anchor: .bottom)
+            }
+        }
+    }
+}
+
+// MARK: - Custom command section
+
+struct CustomCommandSection: View {
+    @EnvironmentObject var model: AppModel
+    let project: Project
+    @State private var draft: String = ""
+    @State private var loaded = false
+
+    var body: some View {
+        let runner = model.customRunner(for: project)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Custom command").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if runner.isRunning {
+                    Button(role: .destructive) { model.stopCustom(project) } label: {
+                        Label("Stop", systemImage: "stop.fill")
+                    }
+                    .controlSize(.small)
+                } else {
+                    Button { commitAndRun() } label: {
+                        Label("Run", systemImage: "play.fill")
+                    }
+                    .controlSize(.small)
+                    .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            HStack {
+                TextField("e.g. npm test -- --watch", text: $draft, onCommit: persist)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+                    .disabled(runner.isRunning)
+            }
+            LogView(runner: runner, tint: .cyan)
+                .frame(minHeight: 100)
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 6).fill(.quaternary))
+        .onAppear {
+            if !loaded { draft = project.customCommand; loaded = true }
+        }
+        .onChange(of: project.id) { _, _ in
+            draft = project.customCommand
+        }
+    }
+
+    private func persist() {
+        var p = project; p.customCommand = draft; model.updateProject(p)
+    }
+
+    private func commitAndRun() {
+        var p = project; p.customCommand = draft; model.updateProject(p)
+        model.startCustom(p)
+    }
+}
+
+// MARK: - Devices pane
+
+struct DevicesPane: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("iOS Simulators & Android emulators")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if model.devicesLoading {
+                    ProgressView().controlSize(.small)
+                }
+                Button {
+                    model.refreshDevices()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+            }
+            .padding(8)
+
+            if model.devices.isEmpty && !model.devicesLoading {
+                VStack {
+                    Spacer()
+                    Text("No devices found.\nClick refresh; install Xcode for iOS sims and the Android SDK for AVDs.")
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.secondary)
+                        .padding()
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    Section("iOS") {
+                        ForEach(model.devices.filter { $0.kind == .ios }) { d in
+                            DeviceRow(device: d)
+                        }
+                    }
+                    Section("Android") {
+                        ForEach(model.devices.filter { $0.kind == .android }) { d in
+                            DeviceRow(device: d)
+                        }
+                    }
+                }
+                .listStyle(.inset)
+            }
+        }
+        .onAppear {
+            // First-load: kick a refresh if we don't have data yet.
+            if model.devices.isEmpty { model.refreshDevices() }
+        }
+    }
+}
+
+struct DeviceRow: View {
+    @EnvironmentObject var model: AppModel
+    let device: VirtualDevice
+
+    var body: some View {
+        HStack {
+            Circle()
+                .fill(device.state == .booted ? .green : .gray)
+                .frame(width: 8, height: 8)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(device.name).font(.system(size: 12, weight: .medium))
+                Text(device.runtime + (device.androidSerial.map { " · \($0)" } ?? ""))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button {
+                model.toggleDevice(device)
+            } label: {
+                Text(device.state == .booted ? "Stop" : "Boot")
+                    .frame(width: 50)
+            }
+            .controlSize(.small)
+            .buttonStyle(.bordered)
+            .tint(device.state == .booted ? .red : .accentColor)
+        }
+        .padding(.vertical, 2)
+        .contextMenu {
+            Button("Copy ID") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(device.id, forType: .string)
+            }
         }
     }
 }

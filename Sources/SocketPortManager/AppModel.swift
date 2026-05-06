@@ -11,6 +11,11 @@ final class AppModel: ObservableObject {
     @Published var lastError: String?
 
     @Published var runners: [Project.ID: ProcessRunner] = [:]
+    /// Independent runner per project for the user-defined "custom command" (separate log).
+    @Published var customRunners: [Project.ID: ProcessRunner] = [:]
+
+    @Published var devices: [VirtualDevice] = []
+    @Published var devicesLoading: Bool = false
 
     /// Whether the menubar popup is currently visible. We pause periodic port scanning when
     /// hidden — except for a short post-Start window where we keep scanning so auto-open fires.
@@ -130,8 +135,10 @@ final class AppModel: ObservableObject {
 
     func removeProject(_ p: Project) {
         runner(for: p).stop()
+        customRunner(for: p).stop()
         projects.removeAll { $0.id == p.id }
         runners.removeValue(forKey: p.id)
+        customRunners.removeValue(forKey: p.id)
         autoOpened.remove(p.id)
         postStartUntil.removeValue(forKey: p.id)
         lastPidTrees.removeValue(forKey: p.id)
@@ -144,6 +151,27 @@ final class AppModel: ObservableObject {
         let r = ProcessRunner()
         runners[p.id] = r
         return r
+    }
+
+    /// Custom-command runner per project (separate from the main launch).
+    func customRunner(for p: Project) -> ProcessRunner {
+        if let r = customRunners[p.id] { return r }
+        let r = ProcessRunner()
+        customRunners[p.id] = r
+        return r
+    }
+
+    /// Run the user-defined custom command via `zsh -i -l -c`. The command is persisted
+    /// on Project.customCommand whenever the textfield changes, so we just read it here.
+    func startCustom(_ project: Project) {
+        let cmd = project.customCommand.trimmingCharacters(in: .whitespaces)
+        guard !cmd.isEmpty else { return }
+        let resolved = LaunchResolver.resolveFallback(command: cmd, projectDir: project.directory)
+        customRunner(for: project).start(resolved)
+    }
+
+    func stopCustom(_ project: Project) {
+        customRunner(for: project).stop()
     }
 
     // MARK: - Start
@@ -211,13 +239,17 @@ final class AppModel: ObservableObject {
     }
 
     private func tick() {
-        // Skip work entirely when the UI is hidden AND no project needs post-start tracking.
         let now = Date()
         let needsPostStart = postStartUntil.contains { _, until in until > now }
-        // Stale post-start entries get removed.
         postStartUntil = postStartUntil.filter { $0.value > now }
 
-        if !isUIVisible && !needsPostStart {
+        // Keep scanning whenever any project we manage is running. Otherwise the pid tree
+        // becomes stale — child processes that fork later (e.g. node spawned by `npm run dev`
+        // a few seconds in) won't be associated with the project and the owner badge in the
+        // All Ports tab will silently show nothing for auto-resumed servers.
+        let anyRunning = runners.values.contains { $0.isRunning }
+
+        if !isUIVisible && !needsPostStart && !anyRunning {
             return
         }
         kickScan()
@@ -310,6 +342,41 @@ final class AppModel: ObservableObject {
             return projects.first { $0.id == id }
         }
         return nil
+    }
+
+    // MARK: - Devices
+
+    private let deviceQueue = DispatchQueue(label: "spm.devices", qos: .utility)
+
+    func refreshDevices() {
+        devicesLoading = true
+        deviceQueue.async { [weak self] in
+            let list = DeviceManager.listAll()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.devices = list
+                self.devicesLoading = false
+            }
+        }
+    }
+
+    /// Boot or shutdown a device based on its current state. Refreshes the list after.
+    func toggleDevice(_ d: VirtualDevice) {
+        deviceQueue.async { [weak self] in
+            switch (d.kind, d.state) {
+            case (.ios, .booted):     _ = DeviceManager.shutdownIOS(d)
+            case (.ios, _):           _ = DeviceManager.bootIOS(d)
+            case (.android, .booted): _ = DeviceManager.shutdownAndroid(d)
+            case (.android, _):       _ = DeviceManager.bootAndroid(d)
+            }
+            // Booting/shutting takes a moment; give the OS a beat before re-querying.
+            Thread.sleep(forTimeInterval: 1.0)
+            let list = DeviceManager.listAll()
+            DispatchQueue.main.async {
+                self?.devices = list
+                self?.devicesLoading = false
+            }
+        }
     }
 
     func killPort(_ p: ListeningPort) {
