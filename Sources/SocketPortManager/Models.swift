@@ -1,0 +1,69 @@
+import Foundation
+
+/// One entry under `.claude/launch.json` → `configurations[]`.
+/// Schema mirrors Claude Code Desktop's preview launch config.
+struct LaunchConfig: Codable, Hashable, Identifiable {
+    var name: String
+    var runtimeExecutable: String?
+    var runtimeArgs: [String]?
+    var program: String?
+    var args: [String]?
+    var port: Int?
+    var cwd: String?
+    var env: [String: String]?
+    var autoPort: Bool?
+
+    var id: String { name }
+}
+
+/// Top-level `.claude/launch.json`.
+struct LaunchFile: Codable {
+    var version: String?
+    var autoVerify: Bool?
+    var configurations: [LaunchConfig]
+}
+
+struct Project: Codable, Identifiable, Hashable {
+    var id: UUID = UUID()
+    var name: String
+    var directory: String
+    /// Parsed from `.claude/launch.json` if present.
+    var configurations: [LaunchConfig] = []
+    /// Used when the project has no launch.json (manual command).
+    var fallbackCommand: String = ""
+    var selectedConfigName: String?
+    var hasLaunchJSON: Bool = false
+    /// User-supplied port override. When set, takes precedence over launch.json port / autoPort
+    /// and is injected as the PORT env var at start time.
+    var portOverride: Int?
+    /// Open http://localhost:<port> in the default browser the first time a port is detected
+    /// after Start. Defaults to true.
+    var autoOpenInBrowser: Bool = true
+    /// Persisted "user wants this running" intent. Set true when user clicks Start, cleared
+    /// only when user explicitly Stops. Used to auto-resume running servers on next launch.
+    var shouldBeRunning: Bool = false
+}
+
+struct ListeningPort: Identifiable, Hashable {
+    var id: String { "\(pid)-\(port)-\(address)" }
+    let pid: Int32
+    let command: String
+    let port: Int
+    let address: String
+    let proto: String
+}
+
+enum RunState: Equatable {
+    case stopped
+    case running(pid: Int32)
+    case exited(code: Int32)
+}
+
+/// Fully-resolved launch ready to hand to ProcessRunner.
+struct ResolvedLaunch {
+    var cwd: String
+    var argv: [String]
+    var env: [String: String]
+    var assignedPort: Int?      // for UI display when autoPort or explicit port present
+    var displayCommand: String  // shell-style preview, for log header
+}
