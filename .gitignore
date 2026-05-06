@@ -6,3 +6,4 @@ Package.resolved
 *.xcworkspace
 SocketPortManager.app/
 *.dSYM/
+*.zip
