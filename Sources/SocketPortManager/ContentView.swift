@@ -137,7 +137,7 @@ struct ProjectRow: View {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
                     Text(project.name).font(.system(size: 12, weight: .medium))
-                    if project.hasLaunchJSON {
+                    if model.hasLaunchJSON(project) {
                         Image(systemName: "checkmark.seal.fill")
                             .font(.system(size: 9))
                             .foregroundStyle(.blue)
@@ -159,86 +159,93 @@ struct ProjectDetail: View {
 
     var body: some View {
         let runner = model.runner(for: project)
-        VStack(alignment: .leading, spacing: 8) {
-            // Header
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(project.name).font(.headline)
-                    Text(project.directory)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                }
-                Spacer()
-                Button {
-                    model.reloadLaunch(project)
-                } label: { Image(systemName: "arrow.clockwise") }
-                    .help("Reload .claude/launch.json")
-
-                if runner.isRunning {
-                    Button(role: .destructive) { model.requestStop(project) } label: {
-                        Label("Stop", systemImage: "stop.fill")
+        // Wrap the whole detail in a ScrollView so adding configurations / large logs / a
+        // populated custom-command section can never push controls out of the popover frame.
+        // Logs inside the scroll have explicit fixed heights (not minHeight) so they don't
+        // expand and steal the entire scroll viewport.
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                // Header
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(project.name).font(.headline)
+                        Text(project.directory)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     }
+                    Spacer()
+                    Button {
+                        model.reloadLaunch(project)
+                    } label: { Image(systemName: "arrow.clockwise") }
+                        .help("Re-read .claude/launch.json from disk")
+
+                    if runner.isRunning {
+                        Button(role: .destructive) { model.requestStop(project) } label: {
+                            Label("Stop", systemImage: "stop.fill")
+                        }
+                    } else {
+                        Button { model.start(project) } label: {
+                            Label("Start", systemImage: "play.fill")
+                        }
+                        .disabled(!canStart)
+                    }
+                }
+
+                // Configuration source — derived from the live launch.json snapshot.
+                if model.hasLaunchJSON(project) {
+                    launchConfigEditor
                 } else {
-                    Button { model.start(project) } label: {
-                        Label("Start", systemImage: "play.fill")
-                    }
-                    .disabled(!canStart)
+                    noLaunchJSONFallback
                 }
-            }
 
-            // Configuration source
-            if project.hasLaunchJSON {
-                launchConfigEditor
-            } else {
-                noLaunchJSONFallback
-            }
+                // Port override (applies in both launch.json and fallback modes)
+                portOverrideField
 
-            // Port override (applies in both launch.json and fallback modes)
-            portOverrideField
-
-            // Ports
-            let ps = model.ports(for: project)
-            if !ps.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Ports").font(.caption).foregroundStyle(.secondary)
-                    ForEach(ps) { p in
-                        HStack {
-                            Text(verbatim: String(p.port)).font(.system(.body, design: .monospaced).bold())
-                            Text(p.address).foregroundStyle(.secondary).font(.caption)
-                            Spacer()
-                            if p.address == "127.0.0.1" || p.address == "*" || p.address == "0.0.0.0" {
-                                Link("open", destination: URL(string: "http://localhost:\(p.port)")!)
-                                    .font(.caption)
+                // Ports
+                let ps = model.ports(for: project)
+                if !ps.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Ports").font(.caption).foregroundStyle(.secondary)
+                        ForEach(ps) { p in
+                            HStack {
+                                Text(verbatim: String(p.port)).font(.system(.body, design: .monospaced).bold())
+                                Text(p.address).foregroundStyle(.secondary).font(.caption)
+                                Spacer()
+                                if p.address == "127.0.0.1" || p.address == "*" || p.address == "0.0.0.0" {
+                                    Link("open", destination: URL(string: "http://localhost:\(p.port)")!)
+                                        .font(.caption)
+                                }
                             }
                         }
                     }
+                    .padding(6)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(.quaternary))
                 }
-                .padding(6)
-                .background(RoundedRectangle(cornerRadius: 6).fill(.quaternary))
+
+                // Main launch log — fixed height so the scroll view governs overall flow.
+                LogView(runner: runner, tint: .green)
+                    .frame(height: 140)
+
+                // Custom command (independent runner & log)
+                CustomCommandSection(project: project)
             }
-
-            // Main launch log
-            LogView(runner: runner, tint: .green)
-                .frame(minHeight: 120)
-
-            // Custom command (independent runner & log)
-            CustomCommandSection(project: project)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private var canStart: Bool {
-        if project.hasLaunchJSON { return project.selectedConfigName != nil }
+        if model.hasLaunchJSON(project) { return project.selectedConfigName != nil }
         return !project.fallbackCommand.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
     @ViewBuilder
     private var launchConfigEditor: some View {
+        let configs = model.launchFile(for: project)?.configurations ?? []
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text(".claude/launch.json").font(.caption).foregroundStyle(.secondary)
+                Text(".claude/launch.json (live)").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Picker("Configuration", selection: Binding(
                     get: { project.selectedConfigName ?? "" },
@@ -247,14 +254,14 @@ struct ProjectDetail: View {
                         p.selectedConfigName = newName
                         model.updateProject(p)
                     })) {
-                    ForEach(project.configurations) { c in
+                    ForEach(configs) { c in
                         Text(c.name).tag(c.name)
                     }
                 }
                 .labelsHidden()
                 .frame(maxWidth: 220)
             }
-            if let cfg = project.configurations.first(where: { $0.name == project.selectedConfigName }) {
+            if let cfg = configs.first(where: { $0.name == project.selectedConfigName }) {
                 ConfigSummary(cfg: cfg)
             }
         }
@@ -265,13 +272,14 @@ struct ProjectDetail: View {
     @ViewBuilder
     private var portOverrideField: some View {
         let runner = model.runner(for: project)
+        let configs = model.launchFile(for: project)?.configurations ?? []
         let configPort: String = {
-            guard let cfg = project.configurations.first(where: { $0.name == project.selectedConfigName }) else { return "—" }
+            guard let cfg = configs.first(where: { $0.name == project.selectedConfigName }) else { return "—" }
             if cfg.autoPort == true { return "auto" }
             if let p = cfg.port { return "\(p)" }
             return "—"
         }()
-        let placeholder = project.hasLaunchJSON ? "from launch.json: \(configPort)" : "blank = let process choose"
+        let placeholder = !configs.isEmpty ? "from launch.json: \(configPort)" : "blank = let process choose"
 
         HStack(spacing: 8) {
             Text("Port").font(.caption).foregroundStyle(.secondary)
@@ -520,7 +528,7 @@ struct CustomCommandSection: View {
                     .disabled(runner.isRunning)
             }
             LogView(runner: runner, tint: .cyan)
-                .frame(minHeight: 100)
+                .frame(height: 110)
         }
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 6).fill(.quaternary))

@@ -27,12 +27,11 @@ struct Project: Codable, Identifiable, Hashable {
     var id: UUID = UUID()
     var name: String
     var directory: String
-    /// Parsed from `.claude/launch.json` if present.
-    var configurations: [LaunchConfig] = []
     /// Used when the project has no launch.json (manual command).
     var fallbackCommand: String = ""
+    /// Which named config the user picked. Only the *name* is persisted — the actual
+    /// configuration is read live from `.claude/launch.json` on every Start and on UI refresh.
     var selectedConfigName: String?
-    var hasLaunchJSON: Bool = false
     /// User-supplied port override. When set, takes precedence over launch.json port / autoPort
     /// and is injected as the PORT env var at start time.
     var portOverride: Int?
@@ -45,6 +44,14 @@ struct Project: Codable, Identifiable, Hashable {
     /// A second freeform shell command (e.g. tests, watcher, lint, db). Persisted per project.
     /// Run via its own ProcessRunner with its own log buffer; independent of the main launch.
     var customCommand: String = ""
+
+    // Codable: only the fields above are encoded. Older snapshots that contain extra keys
+    // (e.g. "configurations" / "hasLaunchJSON" from previous versions) decode fine —
+    // unknown keys are silently ignored.
+    enum CodingKeys: String, CodingKey {
+        case id, name, directory, fallbackCommand, selectedConfigName,
+             portOverride, autoOpenInBrowser, shouldBeRunning, customCommand
+    }
 }
 
 // MARK: - Virtual devices (iOS Simulator / Android emulator)

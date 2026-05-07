@@ -17,6 +17,11 @@ final class AppModel: ObservableObject {
     @Published var devices: [VirtualDevice] = []
     @Published var devicesLoading: Bool = false
 
+    /// Live snapshot of each project's `.claude/launch.json`. NOT persisted — we re-read
+    /// from disk on demand (UI refresh, popup open, every Start) so external edits to the
+    /// file are picked up without manual sync.
+    @Published private(set) var launchFiles: [Project.ID: LaunchFile] = [:]
+
     /// Whether the menubar popup is currently visible. We pause periodic port scanning when
     /// hidden — except for a short post-Start window where we keep scanning so auto-open fires.
     @Published private(set) var isUIVisible: Bool = false
@@ -43,7 +48,11 @@ final class AppModel: ObservableObject {
 
     init() {
         load()
-        for i in projects.indices { reloadLaunch(into: &projects[i]) }
+        // Initial read of every project's launch.json on boot, so the UI can render configs
+        // immediately. Cache is refreshed on every reload button / popup open / Start.
+        for p in projects {
+            launchFiles[p.id] = LaunchResolver.read(projectDir: p.directory)
+        }
         // Pre-create runners for all loaded projects so auto-restore works even before UI.
         for p in projects where runners[p.id] == nil {
             runners[p.id] = ProcessRunner()
@@ -72,6 +81,12 @@ final class AppModel: ObservableObject {
 
     func uiDidAppear() {
         isUIVisible = true
+        // Re-read every project's launch.json each time the popup opens so external edits
+        // by the user (or by Claude Code itself) appear without needing a manual refresh.
+        for p in projects {
+            launchFiles[p.id] = LaunchResolver.read(projectDir: p.directory)
+        }
+        validateSelectedConfigs()
         kickScan()
     }
     func uiDidDisappear() {
@@ -97,34 +112,48 @@ final class AppModel: ObservableObject {
     func addProject(directory: String) {
         let url = URL(fileURLWithPath: directory)
         var p = Project(name: url.lastPathComponent, directory: url.path)
-        reloadLaunch(into: &p)
+        // Read the live launch.json once so we can pick a sensible default selectedConfigName.
+        let file = LaunchResolver.read(projectDir: p.directory)
+        launchFiles[p.id] = file
+        p.selectedConfigName = file?.configurations.first?.name
         projects.append(p)
         runners[p.id] = ProcessRunner()
         selectedProjectID = p.id
         save()
     }
 
-    func reloadLaunch(into project: inout Project) {
-        if let file = LaunchResolver.read(projectDir: project.directory) {
-            project.configurations = file.configurations
-            project.hasLaunchJSON = true
-            if project.selectedConfigName == nil
-                || !file.configurations.contains(where: { $0.name == project.selectedConfigName }) {
-                project.selectedConfigName = file.configurations.first?.name
-            }
-        } else {
-            project.configurations = []
-            project.hasLaunchJSON = false
-            project.selectedConfigName = nil
-        }
+    /// Public refresh — re-read launch.json from disk for one project. Triggered by the
+    /// reload button in the UI or by an explicit user action.
+    func reloadLaunch(_ project: Project) {
+        launchFiles[project.id] = LaunchResolver.read(projectDir: project.directory)
+        validateSelectedConfigs()
     }
 
-    func reloadLaunch(_ project: Project) {
-        guard let idx = projects.firstIndex(where: { $0.id == project.id }) else { return }
-        var p = projects[idx]
-        reloadLaunch(into: &p)
-        projects[idx] = p
+    /// If a previously-selected config no longer exists in the live launch.json, fall back
+    /// to the first available one (or nil if there are none).
+    private func validateSelectedConfigs() {
+        for (idx, p) in projects.enumerated() {
+            let configs = launchFiles[p.id]?.configurations ?? []
+            let stillValid = p.selectedConfigName.flatMap { name in
+                configs.first(where: { $0.name == name })
+            } != nil
+            if !stillValid {
+                var copy = p
+                copy.selectedConfigName = configs.first?.name
+                projects[idx] = copy
+            }
+        }
         save()
+    }
+
+    /// Live launch.json view for a project (or nil if the file is missing / unparseable).
+    func launchFile(for project: Project) -> LaunchFile? {
+        launchFiles[project.id]
+    }
+
+    /// Convenience: was a `.claude/launch.json` found for this project?
+    func hasLaunchJSON(_ project: Project) -> Bool {
+        launchFiles[project.id] != nil
     }
 
     func updateProject(_ p: Project) {
@@ -142,6 +171,7 @@ final class AppModel: ObservableObject {
         autoOpened.remove(p.id)
         postStartUntil.removeValue(forKey: p.id)
         lastPidTrees.removeValue(forKey: p.id)
+        launchFiles.removeValue(forKey: p.id)
         if selectedProjectID == p.id { selectedProjectID = projects.first?.id }
         save()
     }
@@ -194,9 +224,16 @@ final class AppModel: ObservableObject {
         // even if the user clicks away from the popup right after Start.
         postStartUntil[project.id] = Date().addingTimeInterval(postStartScanWindow)
 
-        if project.hasLaunchJSON,
+        // Always read .claude/launch.json fresh from disk at Start time — this way any edit
+        // since the popup opened (manual or by Claude Code) takes effect on the *next* run
+        // without a separate refresh step. Update the cached snapshot as a side effect.
+        let liveFile = LaunchResolver.read(projectDir: project.directory)
+        launchFiles[project.id] = liveFile
+        let liveConfigs = liveFile?.configurations ?? []
+
+        if !liveConfigs.isEmpty,
            let name = project.selectedConfigName,
-           let cfg = project.configurations.first(where: { $0.name == name }) {
+           let cfg = liveConfigs.first(where: { $0.name == name }) {
             guard var resolved = LaunchResolver.resolve(cfg, projectDir: project.directory) else {
                 lastError = "Config \"\(name)\" has neither runtimeExecutable nor program."
                 return
